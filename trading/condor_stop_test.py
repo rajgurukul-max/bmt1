@@ -16,7 +16,7 @@ Costs: the project's Zerodha charge model for entry and, if stopped out, exit. T
 (+/- a few thousand a week); the comparison between stops is what matters.
 
 Data: the 5-year file from `ribbon_exit_test.py --multiyear` + latest days from Yahoo; --yahoo = 60-day check.
-Usage on the VPS:  ~/venv/bin/python condor_stop_test.py
+Usage on the VPS:  ~/venv/bin/python condor_stop_test.py [--slip 1.5] [--ivbump 3]
 """
 from __future__ import annotations
 
@@ -54,9 +54,9 @@ class Condor:
         self.kc, self.kp, self.lc, self.lp = r(s0 + SHORT), r(s0 - SHORT), r(s0 + LONG), r(s0 - LONG)
         self.end, self.vix, self.mult = end, vix, mult
 
-    def legs(self, s: float, ts: pd.Timestamp) -> dict:
+    def legs(self, s: float, ts: pd.Timestamp, bump: float = 0.0) -> dict:
         t = max((self.end - ts).total_seconds(), 0) / (365 * 86400)
-        base = self.vix.prev(ts.date()) / 100 * self.mult
+        base = self.vix.prev(ts.date()) / 100 * self.mult + bump / 100
         iv = lambda k: max(base + SKEW * (1 - k / s) * 100, 0.05)
         return dict(sc=st.bs(s, self.kc, t, iv(self.kc), True), sp=st.bs(s, self.kp, t, iv(self.kp), False),
                     bc=st.bs(s, self.lc, t, iv(self.lc), True), bp=st.bs(s, self.lp, t, iv(self.lp), False))
@@ -108,13 +108,16 @@ def expiries(tdays: list[date]) -> list[date]:
     return sorted(set(out))
 
 
-def week_results(bars: pd.DataFrame, cd: Condor, entry_ts: pd.Timestamp) -> dict:
-    """P&L (Rs, before entry charges) of each stop variant for one week."""
+def week_results(bars: pd.DataFrame, cd: Condor, entry_ts: pd.Timestamp, slip: float = 0.0, bump: float = 0.0) -> dict:
+    """P&L (Rs, before entry charges) of each stop variant for one week.
+    slip: bid-ask slippage in option points per leg per fill (4 legs at entry and 4 at exit, every variant).
+    bump: implied-vol points added to every MARK after entry (real IV jumps when the market moves toward a strike);
+    it only matters to variants that exit early -- hold-to-expiry ends at intrinsic value whatever the IV."""
     s0 = bars.open.iloc[0]
     L0 = cd.legs(s0, entry_ts)
     credit = Condor.net(L0)
-    pnl = lambda s, ts: (credit - Condor.net(cd.legs(s, ts))) * QTY
-    res = {"credit": credit * QTY, "entry_ch": charges(L0, False)}
+    pnl = lambda s, ts: (credit - Condor.net(cd.legs(s, ts, bump))) * QTY
+    res = {"credit": credit * QTY, "entry_ch": charges(L0, False) + slip * 4 * QTY}
     for name, (kind, amt) in VARIANTS:
         stop = -min(credit * QTY, amt) if kind == "amt" else None
         out, ch = None, 0.0
@@ -132,12 +135,13 @@ def week_results(bars: pd.DataFrame, cd: Condor, entry_ts: pd.Timestamp) -> dict
                 elif r.high >= cd.kc or r.low <= cd.kp:
                     out = min(pnl(cd.kc if r.high >= cd.kc else r.open, r.ts), pnl(cd.kp if r.low <= cd.kp else r.open, r.ts))
             if out is not None:
-                ch = charges(cd.legs(r.close, r.ts), True)
+                ch = charges(cd.legs(r.close, r.ts, bump), True) + slip * 4 * QTY
                 break
         stopped = out is not None
         if not stopped:
             last = bars.iloc[-1]
             out = pnl(last.close, last.ts)
+            ch = slip * 4 * QTY
         res[name] = (out - res["entry_ch"] - ch, stopped)
     return res
 
@@ -145,6 +149,10 @@ def week_results(bars: pd.DataFrame, cd: Condor, entry_ts: pd.Timestamp) -> dict
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--yahoo", action="store_true", help="quick check: last 60 days from Yahoo, no files")
+    ap.add_argument("--slip", type=float, default=0.0,
+                    help="stress: bid-ask slippage, option points per leg per fill (try 1.5)")
+    ap.add_argument("--ivbump", type=float, default=0.0,
+                    help="stress: implied-vol points added to every mark after entry (try 2-4)")
     args = ap.parse_args()
     if args.yahoo:
         d = ft.normalize(rx.yahoo_recent())
@@ -163,6 +171,9 @@ def main() -> None:
         print(f"October 2026 data not present: using the default IV multiplier {m}.")
     else:
         print(f"IV multiplier calibrated to your 4 real October credits: {m:.2f} x VIX.")
+    if args.slip or args.ivbump:
+        print(f"STRESS: slippage {args.slip:g} pts per leg per fill (4 legs in, 4 legs out), "
+              f"+{args.ivbump:g} vol points on every mark after entry.")
     rows = []
     for yr in sorted(set(d.ts.dt.year)):
         part = d[(d.ts >= pd.Timestamp(yr, 1, 1) - pd.Timedelta(days=15)) & (d.ts < pd.Timestamp(yr + 1, 1, 1))].copy()
@@ -187,7 +198,7 @@ def main() -> None:
             if len(bars) < 100 or (bars.ts.dt.date == e).sum() < 60:
                 continue
             cd = Condor(bars.open.iloc[0], pd.Timestamp(e) + pd.Timedelta(hours=15, minutes=30), vix, m)
-            r = week_results(bars, cd, bars.ts.iloc[0])
+            r = week_results(bars, cd, bars.ts.iloc[0], args.slip, args.ivbump)
             r.update(week=str(ed), yr=yr, era="Tuesday" if monday >= date(2025, 8, 25) else "Thursday")
             rows.append(r)
         print(f"  {yr}: {sum(1 for r in rows if r['yr'] == yr)} weeks", flush=True)
