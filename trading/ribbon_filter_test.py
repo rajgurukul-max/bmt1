@@ -75,7 +75,12 @@ def normalize(d: pd.DataFrame) -> pd.DataFrame:
     ts = pd.to_datetime(d["ts"] if "ts" in d else d["date"], utc=True).dt.tz_convert("Asia/Kolkata")
     d = d.assign(ts=ts.dt.tz_localize(None))[["ts", "open", "high", "low", "close"]].dropna()
     hm = d.ts.dt.strftime("%H:%M")
-    return d[(hm >= "09:15") & (hm < "15:30")].sort_values("ts").drop_duplicates("ts").reset_index(drop=True)
+    d = d[(hm >= "09:15") & (hm < "15:30")].sort_values("ts").drop_duplicates("ts")
+    # Drop short special sessions (the Diwali Muhurat hour, e.g. Sun 8 Nov 2026): a normal day has 75 five-minute
+    # candles; the live script never trades them. The last day is kept so a half-finished day still works.
+    day = d.ts.dt.date
+    keep = (d.groupby(day).ts.transform("size") >= 40) | (day == day.max())
+    return d[keep].reset_index(drop=True)
 
 
 def load_yahoo(path: str) -> pd.DataFrame:
