@@ -16,7 +16,7 @@ Costs: the project's Zerodha charge model for entry and, if stopped out, exit. T
 (+/- a few thousand a week); the comparison between stops is what matters.
 
 Data: the 5-year file from `ribbon_exit_test.py --multiyear` + latest days from Yahoo; --yahoo = 60-day check.
-Usage on the VPS:  ~/venv/bin/python condor_stop_test.py [--slip 1.5] [--ivbump 3]
+Usage on the VPS:  ~/venv/bin/python condor_stop_test.py [--slip 1] [--ivbump 3]
 """
 from __future__ import annotations
 
@@ -110,14 +110,15 @@ def expiries(tdays: list[date]) -> list[date]:
 
 def week_results(bars: pd.DataFrame, cd: Condor, entry_ts: pd.Timestamp, slip: float = 0.0, bump: float = 0.0) -> dict:
     """P&L (Rs, before entry charges) of each stop variant for one week.
-    slip: bid-ask slippage in option points per leg per fill (4 legs at entry and 4 at exit, every variant).
+    slip: bid-ask slippage in option points per leg when the 4 legs are CLOSED (every variant; entry slippage is
+    already inside the credits the model is calibrated to, which are your real fills).
     bump: implied-vol points added to every MARK after entry (real IV jumps when the market moves toward a strike);
     it only matters to variants that exit early -- hold-to-expiry ends at intrinsic value whatever the IV."""
     s0 = bars.open.iloc[0]
     L0 = cd.legs(s0, entry_ts)
     credit = Condor.net(L0)
     pnl = lambda s, ts: (credit - Condor.net(cd.legs(s, ts, bump))) * QTY
-    res = {"credit": credit * QTY, "entry_ch": charges(L0, False) + slip * 4 * QTY}
+    res = {"credit": credit * QTY, "entry_ch": charges(L0, False)}
     for name, (kind, amt) in VARIANTS:
         stop = -min(credit * QTY, amt) if kind == "amt" else None
         out, ch = None, 0.0
@@ -150,7 +151,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--yahoo", action="store_true", help="quick check: last 60 days from Yahoo, no files")
     ap.add_argument("--slip", type=float, default=0.0,
-                    help="stress: bid-ask slippage, option points per leg per fill (try 1.5)")
+                    help="stress: bid-ask slippage when closing, option points per leg (try 1)")
     ap.add_argument("--ivbump", type=float, default=0.0,
                     help="stress: implied-vol points added to every mark after entry (try 2-4)")
     args = ap.parse_args()
@@ -172,7 +173,7 @@ def main() -> None:
     else:
         print(f"IV multiplier calibrated to your 4 real October credits: {m:.2f} x VIX.")
     if args.slip or args.ivbump:
-        print(f"STRESS: slippage {args.slip:g} pts per leg per fill (4 legs in, 4 legs out), "
+        print(f"STRESS: slippage {args.slip:g} pts per leg when closing (4 legs), "
               f"+{args.ivbump:g} vol points on every mark after entry.")
     rows = []
     for yr in sorted(set(d.ts.dt.year)):
