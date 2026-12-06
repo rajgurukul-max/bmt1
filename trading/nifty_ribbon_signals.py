@@ -28,6 +28,10 @@ the nearest weekly after today (never an expiry-day option); if that strike is
 a leg of the open Nifty condor, one strike ITM is used instead so the two never
 share a symbol. A file RIBBON_KILL_SWITCH stops new trades (exits still run).
 
+Profit protection (intraday setup): once a trade is +60 pts the stop moves up to the entry price, and from
++150 pts a trailing stop follows 80 pts behind the best price. 5-year test: +6,892 pts vs +7,456 without the
+break-even step, but a 20% smaller worst dip (780 vs 972 pts) and better in the weak years.
+
 A separate CARRY setup can run alongside (--carry-lots N, paper unless
 --carry-live): the same entries, but a trade that is in profit at 15:10 is kept
 overnight (NRML, options with >= 5 days to expiry) and ends on the stop / EMA21
@@ -70,6 +74,7 @@ EXIT_TRIES = 3
 STOP_PTS = 60.0
 EMA_EXIT_BUFFER = 20.0        # exit when price is this far through EMA21
 TRAIL_START, TRAIL_GAP = 150.0, 80.0   # once +150 pts, exit on an 80-pt pullback from the best price
+BE_AT = 60.0                           # once +60 pts, the stop moves up to the entry price (intraday setup only)
 # The separate CARRY setup (--carry-lots N): same entries, but a trade that is in profit at 15:10
 # is kept overnight; it ends on the stop / EMA21 / a wider trailing stop (a gap exits at the open).
 CARRY_TRAIL = (200.0, 100.0)
@@ -263,8 +268,10 @@ class Engine:
     so it can be tested without Kite."""
 
     def __init__(self, alerts, state: dict | None = None, trader: OptionTrader | None = None,
-                 carry: bool = False, trail: tuple[float, float] = (TRAIL_START, TRAIL_GAP), quiet: bool = False):
+                 carry: bool = False, trail: tuple[float, float] = (TRAIL_START, TRAIL_GAP), quiet: bool = False,
+                 be_at: float | None = None):
         self.alerts = alerts
+        self.be_at = be_at                      # move the stop to the entry price once this many pts in profit
         self.s = state or {}
         self.trader = trader
         self.carry = carry                      # keep a trade overnight when it is in profit at 15:10
@@ -325,8 +332,11 @@ class Engine:
             # stop-loss (as backtested) -- so it does not block that direction for the rest of the day.
             ema_first = not b.empty and (float(b.iloc[-1].e21) - side * EMA_EXIT_BUFFER - pos["stop"]) * side > 0
             if not ema_first and ((side > 0 and ltp <= pos["stop"]) or (side < 0 and ltp >= pos["stop"])):
-                self._exit(st, ltp, f"STOP HIT at {ltp:.0f} (stop {pos['stop']:.0f})")
-                st.setdefault("stopped", []).append(side)
+                at_entry = bool(pos.get("be_on"))
+                self._exit(st, ltp, (f"BREAK-EVEN STOP at {ltp:.0f} (stop had been moved to the entry {pos['stop']:.0f})"
+                                     if at_entry else f"STOP HIT at {ltp:.0f} (stop {pos['stop']:.0f})"))
+                if not at_entry:                # only a real 60-pt stop-out blocks that direction for the day
+                    st.setdefault("stopped", []).append(side)
                 return
             best = pos.get("best", pos["entry"])
             if (best - pos["entry"]) * side >= self.trail_start:
@@ -343,6 +353,11 @@ class Engine:
                                         f"{'below' if side > 0 else 'above'} EMA21 ({e21:.0f})")
                     return
             pos["best"] = max(best, ltp) if side > 0 else min(best, ltp)
+            if self.be_at and not pos.get("be_on") and (pos["best"] - pos["entry"]) * side >= self.be_at:
+                pos["be_on"], pos["stop"] = True, pos["entry"]
+                self.alerts.send("INFO", f"Stop moved to your entry ({pos['entry']:.0f})",
+                                 f"+{self.be_at:.0f} pts reached: from here this trade can no longer end as a "
+                                 f"60-pt loss. Exit at {pos['entry']:.0f} if price comes back to it.")
             if not pos.get("trail_on") and (pos["best"] - pos["entry"]) * side >= self.trail_start:
                 pos["trail_on"] = True
                 self.alerts.send("INFO", f"Trailing stop ON (+{self.trail_start:.0f} pts reached)",
@@ -408,6 +423,7 @@ class Engine:
                          f"{'below' if side > 0 else 'above'} EMA21 (now {last.e21:.0f} -> exit at "
                          f"{last.e21 - side * EMA_EXIT_BUFFER:.0f}, moves with EMA21)"
                          f"{'; kept overnight only if in profit at 15:10' if self.carry else ', or at 15:10'}. "
+                         f"{f'At +{self.be_at:.0f} pts the stop moves up to your entry. ' if self.be_at else ''}"
                          f"Once +{self.trail_start:.0f} pts: trailing stop {self.trail_gap:.0f} pts from the best.\n"
                          f"Futures: {'buy' if side > 0 else 'sell'} Nifty fut | Options: buy ATM "
                          f"{'CE' if side > 0 else 'PE'}.")
@@ -469,7 +485,7 @@ def main() -> None:
         alerts.send("ERROR", f"{t['symbol']} from {state['day']} may still be open",
                     f"The script did not record its exit ({t['left']} qty). Check Kite positions. Saved to {old.name}.")
     trader = OptionTrader(kite, alerts, args.lots, args.live)
-    eng = Engine(alerts, state, trader)
+    eng = Engine(alerts, state, trader, be_at=BE_AT)
     mode = (f"LIVE ORDERS: {args.lots} lots ATM CE/PE per signal" if args.live
             else f"PAPER trades ({args.lots} lots), no orders")
     ceng = None
