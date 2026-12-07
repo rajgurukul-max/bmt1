@@ -56,7 +56,8 @@ def yahoo_recent(symbol: str = "%5ENSEI") -> pd.DataFrame | None:
 MULTI_CACHE = ft.CACHE.with_name("NIFTY50_5minute_multiyear.csv")
 
 
-def multiyear(years: int, download: bool, book: bool = False, rally: bool = False, stops: bool = False) -> None:
+def multiyear(years: int, download: bool, book: bool = False, rally: bool = False, stops: bool = False,
+              bounce_mode: bool = False) -> None:
     """The live rule and the main filter ideas, year by year. Each calendar year is run on its own
     with prices rescaled so its median close is 25,000 -- the 60-pt stop, 120-pt first hour, 20-pt
     EMA buffer and the trails then mean the same % move in every year. Results are in those
@@ -77,6 +78,22 @@ def multiyear(years: int, download: bool, book: bool = False, rally: bool = Fals
                 ("20-pt pullback entry (6 candles)", {**lt, "pullback": 20, "pb_bars": 6}),
                 ("old exit: close through EMA21, no trail", dict(exit_mode="close")),
                 ("CARRY setup", cy), ("CARRY, skip if RSI beyond 80/20", {**cy, "rsi_cap": 80})]
+    if bounce_mode:     # buy the pullback to EMA21 (green close just above it) instead of / as well as the ribbon entry
+        lb = {**lt, "be": 60}
+
+        def bn(**kw) -> dict:
+            b = dict(band=30, touch=10, rsi=50, stop_buf=20, e9=True)
+            b.update(kw)
+            return {**lb, "bounce": b}
+        variants = [("LIVE now: ribbon entry", lb),
+                    ("BOUNCE only: green close <=30 above EMA21 after a dip to it, EMA9>21>50, RSI>=50", bn()),
+                    ("  ... trend = only EMA21 > EMA50 (no EMA9 condition)", bn(e9=False)),
+                    ("  ... close within 20 of EMA21", bn(band=20)), ("  ... close within 45 of EMA21", bn(band=45)),
+                    ("  ... dip must come within 25 of EMA21", bn(touch=25)),
+                    ("  ... RSI >= 55", bn(rsi=55)), ("  ... RSI >= 45", bn(rsi=45)),
+                    ("  ... break-even at +40 instead of +60", {**bn(), "be": 40}),
+                    ("RIBBON + BOUNCE (either signal)", bn(also=True)),
+                    ("RIBBON + BOUNCE, trend = EMA21 > EMA50 only", bn(also=True, e9=False))]
     if stops:           # does a wider stop, no EMA21 exit, or later entries help? (live = stop 60 + EMA21 exit + BE +60)
         lb = {**lt, "be": 60}
         nx = lambda sp, **kw: {"exit_mode": "none", "trail": (150, 80), "be": 60, "stop_pts": sp, **kw}
@@ -157,6 +174,20 @@ def multiyear(years: int, download: bool, book: bool = False, rally: bool = Fals
               f"and hold {win.pts[win.pts >= win.pts.quantile(0.9)].sum() / a.pts.sum():.0%} of the total profit.")
 
 
+def bounce_signal(last, prev, b: dict) -> tuple[bool, bool]:
+    """Pullback-to-EMA21 entry: a 10-min candle that CLOSES GREEN (red for a short) just above EMA21 (below, for a
+    short) after the price dipped back to the average. b: band = max pts the close may be from EMA21; touch = how
+    close to EMA21 the candle or the one before must have come; rsi = minimum RSI (100-rsi for a short); e9 = also
+    require EMA9 > EMA21 > EMA50 (False: only EMA21 > EMA50)."""
+    trend_up = last.e21 > last.e50 and (not b["e9"] or last.e9 > last.e21)
+    trend_dn = last.e21 < last.e50 and (not b["e9"] or last.e9 < last.e21)
+    up = (last.close > last.open and 0 <= last.close - last.e21 <= b["band"] and trend_up and last.rsi >= b["rsi"]
+          and min(last.low, prev.low) <= last.e21 + b["touch"])
+    dn = (last.close < last.open and 0 <= last.e21 - last.close <= b["band"] and trend_dn and last.rsi <= 100 - b["rsi"]
+          and max(last.high, prev.high) >= last.e21 - b["touch"])
+    return up, dn
+
+
 def momentum(entry: str, s: int, last, prev, recent: list) -> bool:
     """The momentum condition on top of the EMA stack + RSI.
     macd          MACD histogram on the signal side and growing (LIVE rule)
@@ -184,7 +215,7 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
              ema50_buf: float | None = None, carry_min: float | None = None,
              max_ext: float | None = None, pullback: float | str | None = None, pb_bars: int = 3,
              rsi_cap: float | None = None, max_day_move: float | None = None,
-             last_entry: str = "14:30") -> pd.DataFrame:
+             last_entry: str = "14:30", bounce: dict | None = None) -> pd.DataFrame:
     """after_stop: 'same' = no more signals that direction after a stop-loss (live),
     'all' = no more signals at all after a stop-loss, 'none' = no block,
     'once' = one trade per direction per day, whatever its result.
@@ -240,7 +271,12 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
                 up = last.close > last.e9 > last.e21 and (not full or last.e21 > last.e50) and last.rsi > 60
                 dn = last.close < last.e9 < last.e21 and (not full or last.e21 < last.e50) and last.rsi < 40
                 lg, sh = up and momentum(entry, 1, last, prev, recent), dn and momentum(entry, -1, last, prev, recent)
+                rl, rs = lg, sh
+                if bounce is not None:           # the EMA21 pullback entry, alone or in addition to the ribbon entry
+                    bu, bd = bounce_signal(last, prev, bounce)
+                    lg, sh = (lg or bu, sh or bd) if bounce.get("also") else (bu, bd)
                 side = 1 if lg else -1 if sh else 0
+                via_bounce = bounce is not None and not (rl if side > 0 else rs)
                 if side and max_ext is not None and abs(last.close - last.e21) > max_ext:
                     side = 0
                 if side and rsi_cap is not None and (last.rsi > rsi_cap if side > 0 else last.rsi < 100 - rsi_cap):
@@ -254,8 +290,11 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
                         limit = last.e9 if pullback == "ema9" else last.close - side * pullback
                         pending = dict(side=side, limit=limit, day=day, until=t + pd.Timedelta(minutes=tf * pb_bars))
                 elif side and not blocked:
+                    risk = stop_pts
+                    if via_bounce:               # stop just under EMA21 (20 pts below it), never wider than the normal stop
+                        risk = max(20.0, min(stop_pts, abs(last.close - last.e21) + bounce["stop_buf"]))
                     pos = dict(side=side, entry=last.close, best=last.close, day=day,
-                               stop=last.close - side * stop_pts)
+                               stop=last.close - side * risk)
                     st["n"] += 1
                     st["traded"].add(side)
         prev_close = r.close
@@ -325,6 +364,8 @@ def main() -> None:
     ap.add_argument("--multiyear", type=int, nargs="?", const=5, default=0, metavar="YEARS",
                     help="year-by-year check of the live rule and the main filter ideas over YEARS years "
                          "(default 5); downloads the history from Kite the first time (needs today's login)")
+    ap.add_argument("--bounce", action="store_true",
+                    help="with --multiyear: buy a green close just above EMA21 after a pullback (alone / with the ribbon)")
     ap.add_argument("--stops", action="store_true",
                     help="with --multiyear: wider stops, no EMA21 exit, and later/earlier entry windows vs the live rule")
     ap.add_argument("--rally", action="store_true",
@@ -343,7 +384,7 @@ def main() -> None:
                     help="with the live exit, compare re-entry rules after a stop-loss")
     args = ap.parse_args()
     if args.multiyear:
-        return multiyear(args.multiyear, args.download, args.book, args.rally, args.stops)
+        return multiyear(args.multiyear, args.download, args.book, args.rally, args.stops, args.bounce)
     sensex = args.index == "sensex"
     if args.yahoo:
         d = ft.normalize(ft.load_yahoo(args.yahoo))
