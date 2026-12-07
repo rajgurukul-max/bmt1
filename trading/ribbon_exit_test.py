@@ -56,7 +56,7 @@ def yahoo_recent(symbol: str = "%5ENSEI") -> pd.DataFrame | None:
 MULTI_CACHE = ft.CACHE.with_name("NIFTY50_5minute_multiyear.csv")
 
 
-def multiyear(years: int, download: bool, book: bool = False, rally: bool = False) -> None:
+def multiyear(years: int, download: bool, book: bool = False, rally: bool = False, stops: bool = False) -> None:
     """The live rule and the main filter ideas, year by year. Each calendar year is run on its own
     with prices rescaled so its median close is 25,000 -- the 60-pt stop, 120-pt first hour, 20-pt
     EMA buffer and the trails then mean the same % move in every year. Results are in those
@@ -77,6 +77,14 @@ def multiyear(years: int, download: bool, book: bool = False, rally: bool = Fals
                 ("20-pt pullback entry (6 candles)", {**lt, "pullback": 20, "pb_bars": 6}),
                 ("old exit: close through EMA21, no trail", dict(exit_mode="close")),
                 ("CARRY setup", cy), ("CARRY, skip if RSI beyond 80/20", {**cy, "rsi_cap": 80})]
+    if stops:           # does a wider stop, no EMA21 exit, or later entries help? (live = stop 60 + EMA21 exit + BE +60)
+        lb = {**lt, "be": 60}
+        nx = lambda sp, **kw: {"exit_mode": "none", "trail": (150, 80), "be": 60, "stop_pts": sp, **kw}
+        variants = [("LIVE now: stop 60, EMA21 exit, break-even at +60", lb)]
+        variants += [(f"stop {x}, EMA21 exit kept", {**lb, "stop_pts": x}) for x in (80, 100, 120)]
+        variants += [(f"stop {x}, NO EMA21 exit (only stop / break-even / trail / 15:10)", nx(x)) for x in (80, 100, 120, 150)]
+        variants += [("entries until 15:00 instead of 14:30", {**lb, "last_entry": "15:00"}),
+                     ("entries from 09:35 to 13:00 only", {**lb, "last_entry": "13:00"})]
     if rally:           # riding a multi-day rally: slower exits for trades that are carried overnight
         slow = {"exit_mode": "none", "hold": True, "carry_min": 0, "ema50_buf": 20}
         variants = [("LIVE intraday", lt), ("CARRY setup (paper now): EMA21 exit, trail 200/100", cy),
@@ -175,7 +183,8 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
              target: float | None = None, hold: bool = False, stop_pts: float = STOP,
              ema50_buf: float | None = None, carry_min: float | None = None,
              max_ext: float | None = None, pullback: float | str | None = None, pb_bars: int = 3,
-             rsi_cap: float | None = None, max_day_move: float | None = None) -> pd.DataFrame:
+             rsi_cap: float | None = None, max_day_move: float | None = None,
+             last_entry: str = "14:30") -> pd.DataFrame:
     """after_stop: 'same' = no more signals that direction after a stop-loss (live),
     'all' = no more signals at all after a stop-loss, 'none' = no block,
     'once' = one trade per direction per day, whatever its result.
@@ -225,7 +234,7 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
                                 pts=(last.close - pos["entry"]) * pos["side"] - COST))
                 pos = None
             elif not pos and prev is not None and last.day == day and known.get(day, False) \
-                    and "09:35" <= last.hhmm < "14:30" and st["n"] < max_signals \
+                    and "09:35" <= last.hhmm < last_entry and st["n"] < max_signals \
                     and (trending.get(day, False) or (last.hhmm >= "10:15" and h1.get(day, 0) >= ft.FIRST_HOUR_MIN)):
                 full = stack == "9-21-50"
                 up = last.close > last.e9 > last.e21 and (not full or last.e21 > last.e50) and last.rsi > 60
@@ -316,6 +325,8 @@ def main() -> None:
     ap.add_argument("--multiyear", type=int, nargs="?", const=5, default=0, metavar="YEARS",
                     help="year-by-year check of the live rule and the main filter ideas over YEARS years "
                          "(default 5); downloads the history from Kite the first time (needs today's login)")
+    ap.add_argument("--stops", action="store_true",
+                    help="with --multiyear: wider stops, no EMA21 exit, and later/earlier entry windows vs the live rule")
     ap.add_argument("--rally", action="store_true",
                     help="with --multiyear: slower exits for carried trades, to ride multi-day rallies")
     ap.add_argument("--book", action="store_true",
@@ -332,7 +343,7 @@ def main() -> None:
                     help="with the live exit, compare re-entry rules after a stop-loss")
     args = ap.parse_args()
     if args.multiyear:
-        return multiyear(args.multiyear, args.download, args.book, args.rally)
+        return multiyear(args.multiyear, args.download, args.book, args.rally, args.stops)
     sensex = args.index == "sensex"
     if args.yahoo:
         d = ft.normalize(ft.load_yahoo(args.yahoo))
