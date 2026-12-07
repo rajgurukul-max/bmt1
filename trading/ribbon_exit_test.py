@@ -92,6 +92,11 @@ def multiyear(years: int, download: bool, book: bool = False, rally: bool = Fals
                     ("  ... dip must come within 25 of EMA21", bn(touch=25)),
                     ("  ... RSI >= 55", bn(rsi=55)), ("  ... RSI >= 45", bn(rsi=45)),
                     ("  ... break-even at +40 instead of +60", {**bn(), "be": 40}),
+                    ("BOUNCE, normal 60-pt stop (not tight under EMA21)", bn(fixed=True)),
+                    ("  ... 60-pt stop, close within 45 of EMA21", bn(fixed=True, band=45)),
+                    ("  ... 60-pt stop, trend = EMA21 > EMA50 only", bn(fixed=True, e9=False)),
+                    ("  ... 60-pt stop, RSI >= 55", bn(fixed=True, rsi=55)),
+                    ("RIBBON + BOUNCE, 60-pt stop", bn(fixed=True, also=True)),
                     ("RIBBON + BOUNCE (either signal)", bn(also=True)),
                     ("RIBBON + BOUNCE, trend = EMA21 > EMA50 only", bn(also=True, e9=False))]
     if stops:           # does a wider stop, no EMA21 exit, or later entries help? (live = stop 60 + EMA21 exit + BE +60)
@@ -291,7 +296,7 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
                         pending = dict(side=side, limit=limit, day=day, until=t + pd.Timedelta(minutes=tf * pb_bars))
                 elif side and not blocked:
                     risk = stop_pts
-                    if via_bounce:               # stop just under EMA21 (20 pts below it), never wider than the normal stop
+                    if via_bounce and not bounce.get("fixed"):   # stop just under EMA21 (20 pts below it), never wider than the normal stop
                         risk = max(20.0, min(stop_pts, abs(last.close - last.e21) + bounce["stop_buf"]))
                     pos = dict(side=side, entry=last.close, best=last.close, day=day,
                                stop=last.close - side * risk, ext=(last.close - last.e21) * side)
