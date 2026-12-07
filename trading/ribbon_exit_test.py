@@ -294,7 +294,7 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
                     if via_bounce:               # stop just under EMA21 (20 pts below it), never wider than the normal stop
                         risk = max(20.0, min(stop_pts, abs(last.close - last.e21) + bounce["stop_buf"]))
                     pos = dict(side=side, entry=last.close, best=last.close, day=day,
-                               stop=last.close - side * risk)
+                               stop=last.close - side * risk, ext=(last.close - last.e21) * side)
                     st["n"] += 1
                     st["traded"].add(side)
         prev_close = r.close
@@ -315,7 +315,7 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
         if r.ts.strftime("%H:%M") >= "15:10" and (
                 not hold or (carry_min is not None and (r.open - pos["entry"]) * s < carry_min)):
             out.append(dict(day=day, side=s, why="15:10", pts=(r.open - pos["entry"]) * s - COST,
-                            nights=(day - pos["day"]).days, mfe=(pos["best"] - pos["entry"]) * s))
+                            nights=(day - pos["day"]).days, mfe=(pos["best"] - pos["entry"]) * s, ext=pos.get("ext")))
             pos = None
             continue
         # 3) price levels known before this 5-min candle; the first one hit exits
@@ -332,7 +332,7 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
         if (s > 0 and r.low <= lvl) or (s < 0 and r.high >= lvl):
             px = min(r.open, lvl) if s > 0 else max(r.open, lvl)            # a gap fills at the open
             out.append(dict(day=day, side=s, why=why, pts=(px - pos["entry"]) * s - COST,
-                            nights=(day - pos["day"]).days, mfe=(pos["best"] - pos["entry"]) * s))
+                            nights=(day - pos["day"]).days, mfe=(pos["best"] - pos["entry"]) * s, ext=pos.get("ext")))
             if why == "stop" and px * s <= (pos["entry"] - s * stop_pts) * s + 1e-9:
                 st["stopped"].add(s)
             pos = None
@@ -347,7 +347,7 @@ def simulate(d: pd.DataFrame, exit_mode: str = "close", touch_buf: float = 0.0,
         pos["best"] = max(pos["best"], r.high) if s > 0 else min(pos["best"], r.low)
         if be and (pos["best"] - pos["entry"]) * s >= be:
             pos["stop"] = max(pos["stop"], pos["entry"]) if s > 0 else min(pos["stop"], pos["entry"])
-    return pd.DataFrame(out, columns=["day", "side", "pts", "why", "nights", "mfe"]).fillna({"nights": 0})
+    return pd.DataFrame(out, columns=["day", "side", "pts", "why", "nights", "mfe", "ext"]).fillna({"nights": 0})
 
 
 def main() -> None:
